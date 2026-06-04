@@ -3,6 +3,7 @@
 
 import os, sys
 import gzip
+import re
 
 output_dir = snakemake.params.output_dir
 metadata_dir = os.path.join(snakemake.params.output_dir, 'metadata')
@@ -412,69 +413,187 @@ def get_read_length_quick(fastq_gz_path, n_reads=20):
     return None
 
 
-def build_rename_map_from_metadata(accession, file_metadata):
-    """
-    Use expected_read_types_ordered from Entrez metadata to build the
-    mapping from split file number to read type.
+# ---------------------------------------------------------------------
+# Decision-tree rename logic (CHANGE 2b)
+#
+# Replaces the previous dedup-only build_rename_map_from_metadata.
+#
+# DESIGN PRINCIPLE: the previous behavior is preserved exactly for
+# every sample that already worked. New size-aware logic activates
+# ONLY when the metadata shows a specific contradiction signature
+# (a non-10x PAIRED library with an unlabeled mate and/or a file
+# labeled R2 that is far smaller than the R1-labeled file). Size is
+# consulted ONLY inside that gated branch, and an internal read-length
+# check confirms the index call so the rule cannot misfire on short
+# biological reads.
+#
+# Branches:
+#   1. 10x                       -> trust metadata label order (UNCHANGED)
+#   2. clean PAIRED (no signature)-> trust metadata labels    (UNCHANGED)
+#   3. PAIRED + contradiction    -> size+length resolve (NEW: GSE226106)
+#   4. SINGLE                    -> one biological read = R1
+#   fallback                     -> previous dedup behavior
+# ---------------------------------------------------------------------
 
-    For multi-lane data, expected_read_types_ordered repeats per lane
-    (e.g. [I1, I2, R1, R2, I1, I2, R1, R2]). parallel-fastq-dump
-    with --split-files merges lanes, so we deduplicate to get the
-    unique ordered types.
+# Dials
+INDEX_MAX_LEN  = 16    # dominant read length <= this confirms an index
+INDEX_FRACTION = 0.5   # a file < this * the R1-labeled size is index-suspect
 
-    Returns: dict {1: 'I1', 2: 'I2', 3: 'R1', 4: 'R2'} or None
-    """
-    meta = file_metadata.get(accession, {})
+
+def _orig_fastqs(meta):
+    return [o for o in (meta.get('original_files') or []) if o.get('is_fastq')]
+
+
+def _dedup_ordered_map(meta):
+    """Previous behavior: dedup expected_read_types_ordered, map by position."""
     ordered = meta.get('expected_read_types_ordered', [])
-
     if not ordered:
         return None
-
-    # Deduplicate: keep first occurrence of each type
-    unique_types = []
-    seen = set()
+    uniq, seen = [], set()
     for rt in ordered:
         if rt not in seen:
-            unique_types.append(rt)
+            uniq.append(rt)
             seen.add(rt)
-
-    if not unique_types:
+    if not uniq:
         return None
-
-    # Build the map: split file index -> read type
-    rename_map = {}
-    for i, rt in enumerate(unique_types):
-        rename_map[i + 1] = rt  # 1-indexed to match _1, _2, _3, _4
-
-    return rename_map
+    return {i + 1: rt for i, rt in enumerate(uniq)}
 
 
-def validate_renamed_files(sample_dir, accession):
+def build_rename_map_from_metadata(accession, file_metadata, sample_dir=None):
     """
-    Post-rename validation: check that R1 looks like barcode+UMI (24-30bp)
-    and R2 looks like cDNA (>=50bp). Warns if reads appear misassigned.
+    Decision-tree rename map: split-file number -> read type.
 
-    Returns True if validation passes, False if reads appear swapped.
+    Returns (rename_map, branch_name) where rename_map is e.g.
+    {1:'R1', 2:'I1', 3:'R2'} or None if no metadata is available.
+    branch_name is logged for auditability.
+
+    sample_dir (optional): when provided, Branch 3 confirms the index
+    call by measuring the actual read length of the suspected index file.
     """
-    r1_path = os.path.join(sample_dir,
-                           f"{accession}_S1_L001_R1_001.fastq.gz")
-    r2_path = os.path.join(sample_dir,
-                           f"{accession}_S1_L001_R2_001.fastq.gz")
+    meta = file_metadata.get(accession, {})
+    if not meta or not meta.get('expected_read_types_ordered') and not _orig_fastqs(meta):
+        return None, 'no_metadata'
+
+    is_10x = bool(meta.get('is_10x'))
+    layout = (meta.get('library_layout') or '').upper()
+    instr  = (meta.get('instrument_model') or '')
+    orig   = _orig_fastqs(meta)
+    read_types = [o.get('read_type') for o in orig]
+    n_unlabeled = sum(1 for rt in read_types
+                      if rt not in ('R1', 'R2', 'R3', 'I1', 'I2'))
+
+    # ---- BRANCH 1: 10x -> trust metadata order (UNCHANGED behavior) ----
+    if is_10x:
+        return _dedup_ordered_map(meta), '10x_metadata'
+
+    # ---- detect the contradiction signature ----
+    r1_sz = next((int(o.get('size', 0) or 0) for o in orig
+                  if o.get('read_type') == 'R1'), None)
+    r2_sz = next((int(o.get('size', 0) or 0) for o in orig
+                  if o.get('read_type') == 'R2'), None)
+    r2_suspect = bool(r1_sz and r2_sz and r2_sz < INDEX_FRACTION * r1_sz)
+    signature = (n_unlabeled > 0) or r2_suspect
+
+    # ---- BRANCH 2: clean PAIRED, no contradiction (UNCHANGED behavior) ----
+    if layout == 'PAIRED' and not signature:
+        return _dedup_ordered_map(meta), 'clean_paired'
+
+    # ---- BRANCH 3: PAIRED + contradiction (NEW: the GSE226106 case) ----
+    if layout == 'PAIRED' and signature:
+        # order original fastqs by submitter R-number (R1, R2, R3...)
+        def _rnum(o):
+            m = re.search(r'_R(\d)_', o.get('filename', ''))
+            return int(m.group(1)) if m else 99
+        ordered = sorted(orig, key=_rnum)
+
+        sizes = [int(o.get('size', 0) or 0) for o in ordered]
+        median_sz = sorted(sizes)[len(sizes) // 2] if sizes else 0
+
+        rename_map = {}
+        cdna_slots = []
+        index_seen = 0
+        for i, o in enumerate(ordered):
+            split_n = i + 1
+            sz = int(o.get('size', 0) or 0)
+            is_small = bool(median_sz and sz < INDEX_FRACTION * median_sz)
+
+            # internal confirmation by read length when files are on disk
+            length = None
+            if sample_dir is not None:
+                length = get_read_length_quick(
+                    os.path.join(sample_dir, f"{accession}_{split_n}.fastq.gz"))
+            length_confirms_index = (length is not None and length <= INDEX_MAX_LEN)
+
+            if is_small and (length is None or length_confirms_index):
+                rename_map[split_n] = 'I1' if index_seen == 0 else 'I2'
+                index_seen += 1
+            else:
+                cdna_slots.append(split_n)
+
+        # assign cDNA mates R1/R2 in submitter R-number order
+        for j, split_n in enumerate(cdna_slots):
+            rename_map[split_n] = 'R1' if j == 0 else ('R2' if j == 1 else f'R{j+1}')
+
+        return rename_map, 'paired_contradiction'
+
+    # ---- BRANCH 4: SINGLE-end ----
+    if layout == 'SINGLE':
+        rename_map = {}
+        for i, o in enumerate(orig):
+            split_n = i + 1
+            length = None
+            if sample_dir is not None:
+                length = get_read_length_quick(
+                    os.path.join(sample_dir, f"{accession}_{split_n}.fastq.gz"))
+            if length is not None and length <= INDEX_MAX_LEN:
+                rename_map[split_n] = 'I1'
+            else:
+                rename_map[split_n] = 'R1'
+        return rename_map, 'single_end'
+
+    # ---- fallback: previous dedup behavior ----
+    return _dedup_ordered_map(meta), 'fallback'
+
+
+def validate_renamed_files(sample_dir, accession, is_10x=False):
+    """
+    Post-rename validation. Checks read lengths against the expectation
+    for the library type:
+      - 10x: R1 should be a 24-30bp barcode+UMI, R2 the cDNA (>=50bp)
+      - bulk: R1 and R2 are both cDNA mates (>=50bp); neither should be
+        an index-length read.
+    Also flags if an index-length read is sitting in an R slot.
+    """
+    r1_path = os.path.join(sample_dir, f"{accession}_S1_L001_R1_001.fastq.gz")
+    r2_path = os.path.join(sample_dir, f"{accession}_S1_L001_R2_001.fastq.gz")
 
     r1_len = get_read_length_quick(r1_path)
     r2_len = get_read_length_quick(r2_path)
 
     if r1_len is None or r2_len is None:
         print(f"  [VALIDATE] Could not read R1/R2 lengths for {accession}")
-        return True  # Can't validate, assume OK
+        return True
 
     valid = True
-    if r1_len <= 12:
-        print(f"  [VALIDATE] WARNING: R1 is {r1_len}bp (looks like index, not barcode+UMI)")
-        valid = False
-    if r2_len <= 12:
-        print(f"  [VALIDATE] WARNING: R2 is {r2_len}bp (looks like index, not cDNA)")
-        valid = False
+    if is_10x:
+        # 10x R1 is the barcode+UMI; should NOT be cDNA-length and not index-length
+        if not (16 <= r1_len <= 32):
+            print(f"  [VALIDATE] WARNING: 10x R1 is {r1_len}bp "
+                  f"(expected ~26-28bp barcode+UMI)")
+            valid = False
+        if r2_len < 50:
+            print(f"  [VALIDATE] WARNING: 10x R2 is {r2_len}bp (expected cDNA >=50bp)")
+            valid = False
+    else:
+        # bulk: both mates are cDNA; an index-length read here is a misassignment
+        if r1_len <= INDEX_MAX_LEN:
+            print(f"  [VALIDATE] WARNING: R1 is {r1_len}bp "
+                  f"(looks like an index, not a cDNA read)")
+            valid = False
+        if r2_len <= INDEX_MAX_LEN:
+            print(f"  [VALIDATE] WARNING: R2 is {r2_len}bp "
+                  f"(looks like an index, not a cDNA read)")
+            valid = False
 
     if valid:
         print(f"  [VALIDATE] OK: R1={r1_len}bp, R2={r2_len}bp")
@@ -549,25 +668,24 @@ for key in gse_dict.keys():
             print(f'Errors: {error}')
 
         # ==============================================================
-        # CHANGE 3: Metadata-informed rename with fallback and validation
+        # CHANGE 3: Metadata-informed rename (decision tree) with
+        #           fallback and layout-aware validation.
         #
-        # Uses expected_read_types_ordered from file_metadata.pkl to
-        # determine the correct mapping from split file numbers to
-        # read types (R1/R2/I1/I2).
-        #
-        # Falls back to hardcoded [R1, R2, I1, I2] if metadata is
-        # unavailable for this accession.
-        #
-        # Validates read lengths after rename and warns if R1/R2
-        # appear to be misassigned.
+        # build_rename_map_from_metadata now returns (map, branch).
+        # The branch is logged so each sample's routing is auditable.
+        # sample_dir is passed so Branch 3/4 can confirm an index call
+        # by measuring the actual read length on disk.
         # ==============================================================
         print(f"\nRenaming {accession} fastqs")
 
-        # Determine rename mapping: metadata-informed or hardcoded fallback
-        rename_map = build_rename_map_from_metadata(accession, file_metadata)
+        meta_for_run = file_metadata.get(accession, {}) or {}
+        is_10x_run = bool(meta_for_run.get('is_10x'))
+
+        rename_map, branch = build_rename_map_from_metadata(
+            accession, file_metadata, sample_dir=sample_dir)
 
         if rename_map:
-            print(f"  Using metadata-informed rename: {rename_map}")
+            print(f"  Rename map ({branch}): {rename_map}")
         else:
             # Hardcoded fallback: _1=R1, _2=R2, _3=I1, _4=I2
             rename_map = {1: 'R1', 2: 'R2', 3: 'I1', 4: 'I2'}
@@ -591,8 +709,8 @@ for key in gse_dict.keys():
             except OSError as e:
                 print(f"  Error renaming _{split_num} -> {read_type}: {e}")
 
-        # Post-rename validation
-        validate_renamed_files(sample_dir, accession)
+        # Post-rename validation (layout-aware)
+        validate_renamed_files(sample_dir, accession, is_10x=is_10x_run)
 
         # Clean up .sra file
         try:
@@ -608,13 +726,17 @@ for key in gse_dict.keys():
 
 # QC Section
 # Go check some files with fastqc
+#
+# NOTE: the second path below previously referenced "_S2_L001_R1_001"
+# which does not exist (the rename produces _S1_L001_R2_001). Corrected
+# to point at the R2 mate so fastqc receives two valid inputs.
 
 for key in gse_dict.keys():
     for accession in gse_dict[key]['run_accession']:
         subprocess_3 = subprocess.Popen(
             ["fastqc", "-t", str(computing_threads), "-o", os.path.join(output_dir, 'QC'), 
              os.path.join(str(output_dir), 'fastq', str(key), str(accession), str(accession) + '_S1_L001_R1_001.fastq.gz'), 
-             os.path.join(str(output_dir), 'fastq', str(key), str(accession), str(accession) + '_S2_L001_R1_001.fastq.gz')], stdout=subprocess.PIPE, text=True)
+             os.path.join(str(output_dir), 'fastq', str(key), str(accession), str(accession) + '_S1_L001_R2_001.fastq.gz')], stdout=subprocess.PIPE, text=True)
         output, error = subprocess_3.communicate()
         print(f'Outputs: {output}')
         print(f'Errors: {error}')
